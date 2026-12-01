@@ -61,6 +61,10 @@ This repository uses **npm workspaces** with TypeScript strict mode across all p
 5. **Account Deletion with 14-Day Grace Period**:
    - `DELETE /api/account` requires password re-entry, sets `users.deleted_at`, immediately revokes all sessions, and enqueues a hard-delete job (`AccountJobScheduler`) for 14 days later.
    - Logging in during the 14-day grace period prompts the user (`403 ACCOUNT_DELETION_PENDING`) and cancels deletion when `cancelDeletion: true` is supplied.
+6. **Frontend Authentication & Account Management ([`apps/web/src/AuthScreen.tsx`](file:///Users/lala/Documents/code/firstwrite/apps/web/src/AuthScreen.tsx), [`apps/web/src/AccountSettingsSection.tsx`](file:///Users/lala/Documents/code/firstwrite/apps/web/src/AccountSettingsSection.tsx), [`apps/web/src/authApi.ts`](file:///Users/lala/Documents/code/firstwrite/apps/web/src/authApi.ts), [`apps/web/src/App.tsx`](file:///Users/lala/Documents/code/firstwrite/apps/web/src/App.tsx))**:
+   - Bootstraps session state via `GET /api/auth/me` before rendering the journal, gating unauthenticated users behind accessible Sign in, Create account, Forgot password, Reset password (`/reset-password?token=...`), and Email verification (`/verify-email?token=...`) flows with proper autofill, post-interaction validation, and `ACCOUNT_DELETION_PENDING` restoration.
+   - Propagates the live session-bound `X-CSRF-Token` on all mutating requests, preserves unsaved writing in IndexedDB if a session expires mid-save (`401`), displays an email verification banner for unverified accounts, and provides Sign out, Active Sessions revocation, Log out everywhere, and password-confirmed Account Deletion inside Settings.
+   - Run frontend authentication tests with `npx vitest run apps/web/src/auth.test.tsx`.
 
 ## What Was Built in Brief 4 (Entries API and the Writing Experience)
 
@@ -153,8 +157,15 @@ cp .env.example .env
 npm ci
 npm run db:migrate
 npm run db:seed
-npm run dev
+# Run the API and web dev servers in two terminals:
+npm run dev --workspace=@firstwrite/api
+npm run dev --workspace=@firstwrite/web
 ```
+
+`npm run db:seed` creates a verified local test user you can sign in with immediately:
+
+- **Email:** `dev@example.com`
+- **Password:** `morning-pages-dev`
 
 The local API and Vite app use the configured local PostgreSQL connection. Production Compose intentionally publishes no host ports and assumes the existing Traefik `proxy` network; see [production operations](./deploy/OPERATIONS.md).
 

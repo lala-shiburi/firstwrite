@@ -1,9 +1,22 @@
 // @vitest-environment jsdom
+import type { AuthUser } from '@firstwrite/shared';
 import { QueryClient } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App.js';
+
+const testUser: AuthUser = {
+  id: '1',
+  email: 'writer@example.com',
+  timezone: 'UTC',
+  emailVerified: true,
+  emailVerifiedAt: '2026-11-01T08:00:00.000Z',
+  aiConsentAt: null,
+  deletionScheduledAt: null,
+  deletionHardDeleteAt: null,
+  requiresVerificationBanner: false,
+};
 
 describe('Brief 4: Morning Pages writing experience & autosave resilience', () => {
   afterEach(() => {
@@ -55,6 +68,8 @@ describe('Brief 4: Morning Pages writing experience & autosave resilience', () =
     render(
       <App
         queryClient={queryClient}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
         timezone="Africa/Johannesburg"
         now={fixedNow}
         autosaveDebounceMs={50}
@@ -141,6 +156,8 @@ describe('Brief 4: Morning Pages writing experience & autosave resilience', () =
     render(
       <App
         queryClient={queryClient}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
         timezone="UTC"
         now={fixedNow}
         autosaveDebounceMs={25}

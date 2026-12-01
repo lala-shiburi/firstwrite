@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { AuthUser } from '@firstwrite/shared';
 import { QueryClient } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React from 'react';
@@ -10,6 +11,18 @@ import { App, type BeforeInstallPromptEvent } from './App.js';
 import { InMemoryOfflineQueueStore } from './offlineQueue.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const testUser: AuthUser = {
+  id: '1',
+  email: 'writer@example.com',
+  timezone: 'UTC',
+  emailVerified: true,
+  emailVerifiedAt: '2026-11-01T08:00:00.000Z',
+  aiConsentAt: null,
+  deletionScheduledAt: null,
+  deletionHardDeleteAt: null,
+  requiresVerificationBanner: false,
+};
 
 describe('Brief 5: PWA, Offline Queue Sync, Install Prompts & Service Worker Cache Safety', () => {
   afterEach(() => {
@@ -70,6 +83,8 @@ describe('Brief 5: PWA, Offline Queue Sync, Install Prompts & Service Worker Cac
     const { unmount } = render(
       <App
         queryClient={queryClient1}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
         timezone="UTC"
         now={fixedNow}
         offlineQueueStore={offlineStore}
@@ -99,6 +114,8 @@ describe('Brief 5: PWA, Offline Queue Sync, Install Prompts & Service Worker Cac
     render(
       <App
         queryClient={queryClient2}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
         timezone="UTC"
         now={fixedNow}
         offlineQueueStore={offlineStore}
@@ -142,6 +159,8 @@ describe('Brief 5: PWA, Offline Queue Sync, Install Prompts & Service Worker Cac
     const { unmount } = render(
       <App
         queryClient={queryClientIos}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
         timezone="UTC"
         userAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
         isStandalone={false}
@@ -157,6 +176,8 @@ describe('Brief 5: PWA, Offline Queue Sync, Install Prompts & Service Worker Cac
     render(
       <App
         queryClient={queryClientChrome}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
         timezone="UTC"
         userAgent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
         isStandalone={false}
@@ -190,7 +211,15 @@ describe('Brief 5: PWA, Offline Queue Sync, Install Prompts & Service Worker Cac
 
     const onReloadSpy = vi.fn();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<App queryClient={queryClient} timezone="UTC" onReloadForUpdate={onReloadSpy} />);
+    render(
+      <App
+        queryClient={queryClient}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
+        timezone="UTC"
+        onReloadForUpdate={onReloadSpy}
+      />,
+    );
 
     window.dispatchEvent(new CustomEvent('sw-update-available'));
 

@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type {
   AuthUser,
   DeleteAccountRequest,
@@ -146,25 +147,36 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return result;
 }
 
-export function formatSessionCookie(rawToken: string, expiresAt: Date): string {
+export function normalizeClientIp(rawIp: string | undefined): string | null {
+  if (!rawIp) return null;
+  const trimmed = rawIp.trim();
+  if (!trimmed) return null;
+  if (isIP(trimmed) !== 0) return trimmed;
+  // Strip IPv4-mapped IPv6 prefix or trailing port if present
+  const withoutMappedPrefix = trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+  if (isIP(withoutMappedPrefix) !== 0) return withoutMappedPrefix;
+  return null;
+}
+
+export function formatSessionCookie(rawToken: string, expiresAt: Date, secure = true): string {
   const maxAgeSec = Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
   return [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
     'Path=/',
     'HttpOnly',
-    'Secure',
+    ...(secure ? ['Secure'] : []),
     'SameSite=Lax',
     `Expires=${expiresAt.toUTCString()}`,
     `Max-Age=${maxAgeSec}`,
   ].join('; ');
 }
 
-export function formatClearSessionCookie(): string {
+export function formatClearSessionCookie(secure = true): string {
   return [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    'Secure',
+    ...(secure ? ['Secure'] : []),
     'SameSite=Lax',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
     'Max-Age=0',
@@ -231,6 +243,8 @@ export function createAuthRouter(options: AuthServiceOptions): {
   } = options;
 
   const router = express.Router();
+  const useSecureCookies =
+    config.NODE_ENV !== 'development' || config.APP_BASE_URL.startsWith('https://');
 
   async function issueSession(
     req: Request,
@@ -242,7 +256,7 @@ export function createAuthRouter(options: AuthServiceOptions): {
     const expiresAt = new Date(currentTime.getTime() + SESSION_TTL_MS);
     const userAgent =
       typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null;
-    const ip = req.ip ?? null;
+    const ip = normalizeClientIp(req.ip);
 
     const session = await repo.createSession({
       userId,
@@ -254,7 +268,7 @@ export function createAuthRouter(options: AuthServiceOptions): {
     });
 
     const csrfToken = deriveCsrfToken(tokenHash, config.SESSION_SECRET);
-    res.setHeader('Set-Cookie', formatSessionCookie(rawToken, expiresAt));
+    res.setHeader('Set-Cookie', formatSessionCookie(rawToken, expiresAt, useSecureCookies));
     res.setHeader('X-CSRF-Token', csrfToken);
 
     return { session, csrfToken };
@@ -295,14 +309,14 @@ export function createAuthRouter(options: AuthServiceOptions): {
     const tokenHash = hashOpaqueToken(rawSessionToken);
     const session = await repo.findActiveSessionByHash(tokenHash, currentTime);
     if (!session) {
-      res.setHeader('Set-Cookie', formatClearSessionCookie());
+      res.setHeader('Set-Cookie', formatClearSessionCookie(useSecureCookies));
       throw new AppError(401, 'UNAUTHORIZED', 'Session expired or invalid');
     }
 
     const user = await repo.findUserById(session.userId);
     if (!user || user.deletedAt !== null) {
       await repo.revokeSessionByHash(tokenHash);
-      res.setHeader('Set-Cookie', formatClearSessionCookie());
+      res.setHeader('Set-Cookie', formatClearSessionCookie(useSecureCookies));
       throw new AppError(401, 'UNAUTHORIZED', 'Account is not active');
     }
 
@@ -310,7 +324,10 @@ export function createAuthRouter(options: AuthServiceOptions): {
     const newExpiresAt = new Date(currentTime.getTime() + SESSION_TTL_MS);
     await repo.updateSessionExpiry(session.id, newExpiresAt);
     session.expiresAt = newExpiresAt;
-    res.setHeader('Set-Cookie', formatSessionCookie(rawSessionToken, newExpiresAt));
+    res.setHeader(
+      'Set-Cookie',
+      formatSessionCookie(rawSessionToken, newExpiresAt, useSecureCookies),
+    );
 
     const csrfToken = deriveCsrfToken(tokenHash, config.SESSION_SECRET);
     res.setHeader('X-CSRF-Token', csrfToken);
@@ -481,7 +498,7 @@ export function createAuthRouter(options: AuthServiceOptions): {
   router.post('/api/auth/logout', requireAuth, requireCsrf, async (req: Request, res: Response) => {
     const { session } = req.auth!;
     await repo.revokeSessionByHash(session.tokenHash);
-    res.setHeader('Set-Cookie', formatClearSessionCookie());
+    res.setHeader('Set-Cookie', formatClearSessionCookie(useSecureCookies));
     res.status(200).json({ status: 'ok' });
   });
 
@@ -591,7 +608,7 @@ export function createAuthRouter(options: AuthServiceOptions): {
 
     // Critical requirement: Successful reset invalidates all existing sessions
     await repo.revokeAllUserSessions(tokenRecord.userId);
-    res.setHeader('Set-Cookie', formatClearSessionCookie());
+    res.setHeader('Set-Cookie', formatClearSessionCookie(useSecureCookies));
 
     res.status(200).json({ status: 'ok' });
   });
@@ -629,7 +646,7 @@ export function createAuthRouter(options: AuthServiceOptions): {
       }
 
       if (targetId === currentSession.id) {
-        res.setHeader('Set-Cookie', formatClearSessionCookie());
+        res.setHeader('Set-Cookie', formatClearSessionCookie(useSecureCookies));
       }
 
       res.status(200).json({ status: 'ok' });
@@ -643,7 +660,7 @@ export function createAuthRouter(options: AuthServiceOptions): {
     async (req: Request, res: Response) => {
       const { user } = req.auth!;
       await repo.revokeAllUserSessions(user.id);
-      res.setHeader('Set-Cookie', formatClearSessionCookie());
+      res.setHeader('Set-Cookie', formatClearSessionCookie(useSecureCookies));
       res.status(200).json({ status: 'ok' });
     },
   );
@@ -744,7 +761,7 @@ export function createAuthRouter(options: AuthServiceOptions): {
     await repo.revokeAllUserSessions(user.id);
     await jobScheduler.enqueueHardDelete(user.id, hardDeleteAt);
 
-    res.setHeader('Set-Cookie', formatClearSessionCookie());
+    res.setHeader('Set-Cookie', formatClearSessionCookie(useSecureCookies));
     res.status(200).json({
       status: 'ok',
       deletionScheduledAt: currentTime.toISOString(),

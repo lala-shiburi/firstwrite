@@ -1,9 +1,22 @@
 // @vitest-environment jsdom
+import type { AuthUser } from '@firstwrite/shared';
 import { QueryClient } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App.js';
+
+const testUser: AuthUser = {
+  id: '1',
+  email: 'writer@example.com',
+  timezone: 'UTC',
+  emailVerified: true,
+  emailVerifiedAt: '2026-11-01T08:00:00.000Z',
+  aiConsentAt: null,
+  deletionScheduledAt: null,
+  deletionHardDeleteAt: null,
+  requiresVerificationBanner: false,
+};
 
 describe('Brief 8: Weekly Reviews View & AI Consent Flow', () => {
   afterEach(() => {
@@ -66,7 +79,14 @@ describe('Brief 8: Weekly Reviews View & AI Consent Flow', () => {
     });
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<App queryClient={queryClient} timezone="UTC" />);
+    render(
+      <App
+        queryClient={queryClient}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
+        timezone="UTC"
+      />,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Weekly reviews' }));
 
@@ -153,7 +173,14 @@ describe('Brief 8: Weekly Reviews View & AI Consent Flow', () => {
     });
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<App queryClient={queryClient} timezone="UTC" />);
+    render(
+      <App
+        queryClient={queryClient}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
+        timezone="UTC"
+      />,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
 

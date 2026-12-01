@@ -1,3 +1,81 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer utilities {
+  /* Hides content visually while keeping it in the accessibility tree */
+  .visually-hidden:where(:not(:focus-within, :active)) {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: nowrap !important;
+  }
+}
+
+/* Auth & account forms: 16px+ font prevents iOS zoom; 48px+ touch target; validate after interaction */
+.auth-input {
+  font: inherit;
+  font-size: max(1rem, 1em);
+  min-height: 48px;
+}
+
+@media (pointer: coarse) {
+  .auth-input {
+    min-height: 52px;
+  }
+}
+
+.auth-input:focus-visible {
+  outline: 2px solid #1c1917;
+  outline-offset: 2px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .auth-input:focus-visible {
+    outline-color: #f5f5f4;
+  }
+}
+
+/* :is() keeps the fallback class working in browsers that do not support :user-invalid */
+.auth-input:is(:user-invalid, .user-invalid-fallback) {
+  border-color: #b91c1c;
+  background-color: #fef2f2;
+}
+
+@media (prefers-color-scheme: dark) {
+  .auth-input:is(:user-invalid, .user-invalid-fallback) {
+    border-color: #f87171;
+    background-color: rgba(127, 29, 29, 0.25);
+  }
+}
+
+.auth-input:is(:user-valid, .user-valid-fallback) {
+  border-color: #15803d;
+}
+
+@media (prefers-color-scheme: dark) {
+  .auth-input:is(:user-valid, .user-valid-fallback) {
+    border-color: #4ade80;
+  }
+}
+
+.auth-field:has(.auth-input:is(:user-invalid, .user-invalid-fallback)) .auth-rules-list {
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  .auth-field:has(.auth-input:is(:user-invalid, .user-invalid-fallback)) .auth-rules-list {
+    color: #fca5a5;
+  }
+}
+
+/* Keep vertical space reserved once password rules are satisfied to avoid layout shift on blur */
+.auth-field:has(.auth-input:is(:user-valid, .user-valid-fallback)) .auth-rules-list {
+  visibility: hidden;
+}

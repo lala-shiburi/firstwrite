@@ -1,6 +1,7 @@
 import {
   countWords,
   getUserLocalDate,
+  type AuthUser,
   type EntriesListResponse,
   type EntryDetail,
   type EntrySummary,
@@ -9,8 +10,19 @@ import {
   type WeeklySummariesListResponse,
   type WeeklySummaryItem,
 } from '@firstwrite/shared';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountSettingsSection } from './AccountSettingsSection.js';
+import {
+  clearCachedUserProfile,
+  fetchCurrentSession,
+  logoutUser,
+  readCachedUserProfile,
+  verifyEmailToken,
+  writeCachedUserProfile,
+  type AuthSessionResult,
+} from './authApi.js';
+import { AuthScreen } from './AuthScreen.js';
 import { createBrowserOfflineQueueStore, type OfflineEntryQueueStore } from './offlineQueue.js';
 import { createDefaultBrowserPushAdapter, type BrowserPushAdapter } from './pushClient.js';
 
@@ -23,7 +35,11 @@ export interface BeforeInstallPromptEvent extends Event {
 
 export interface MorningPagesAppProps {
   queryClient?: QueryClient;
-  /** User IANA timezone (defaults to browser timezone or UTC) */
+  /** Optional initial authenticated user (pass null to start signed out; omit to check /api/auth/me) */
+  initialUser?: AuthUser | null;
+  /** Optional URL path+search override for testing /verify-email and /reset-password routes */
+  initialPath?: string;
+  /** User IANA timezone override (defaults to authenticated user's timezone, then browser timezone or UTC) */
   timezone?: string;
   /** Daily word goal (defaults to 750 words per schema.sql) */
   dailyWordGoal?: number;
@@ -115,13 +131,69 @@ function shiftYearMonth(yearMonth: string, deltaMonths: number): string {
   return `${String(d.getUTCFullYear()).padStart(4, '0')}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
+interface AuthUrlRoute {
+  route: 'app' | 'verify-email' | 'reset-password';
+  token: string | null;
+}
+
+function parseAuthUrlRoute(pathOverride?: string): AuthUrlRoute {
+  const rawPath =
+    pathOverride ??
+    (typeof window !== 'undefined' ? `${window.location.pathname}${window.location.search}` : '/');
+  try {
+    const parsed = new URL(rawPath, 'http://localhost');
+    if (parsed.pathname === '/verify-email') {
+      return { route: 'verify-email', token: parsed.searchParams.get('token') };
+    }
+    if (parsed.pathname === '/reset-password') {
+      return { route: 'reset-password', token: parsed.searchParams.get('token') };
+    }
+  } catch {
+    // Fallback to app root
+  }
+  return { route: 'app', token: null };
+}
+
+function clearBrowserAuthRoute(): void {
+  if (typeof window === 'undefined') return;
+  if (window.location.pathname !== '/' || window.location.search !== '') {
+    try {
+      window.history.replaceState({}, '', '/');
+    } catch {
+      // Ignore history errors in restricted environments
+    }
+  }
+}
+
+export interface MorningPagesShellProps extends Omit<
+  MorningPagesAppProps,
+  'queryClient' | 'initialUser' | 'initialPath'
+> {
+  user?: AuthUser;
+  csrfToken?: string;
+  onCsrfTokenChange?: (token: string) => void;
+  onSignOut?: () => Promise<void>;
+  onSignedOutLocally?: (notice: string) => void;
+  onSessionExpired?: (message?: string) => void;
+  authBannerMessage?: string | null;
+  onDismissAuthBanner?: () => void;
+}
+
 export function MorningPagesShell({
-  timezone = detectBrowserTimezone(),
+  user,
+  csrfToken: controlledCsrfToken,
+  onCsrfTokenChange,
+  onSignOut,
+  onSignedOutLocally,
+  onSessionExpired,
+  authBannerMessage,
+  onDismissAuthBanner,
+  timezone: timezoneProp,
   dailyWordGoal = 750,
   now = () => new Date(),
   autosaveDebounceMs = 1500,
   retryBaseDelayMs = 1500,
-  initialCsrfToken = 'dev-csrf-token',
+  initialCsrfToken = '',
   offlineQueueStore = defaultOfflineQueueStore,
   pushAdapter = defaultPushAdapter,
   vapidPublicKey = (import.meta.env?.VITE_VAPID_PUBLIC_KEY as string | undefined) ??
@@ -129,7 +201,8 @@ export function MorningPagesShell({
   userAgent = typeof navigator !== 'undefined' ? navigator.userAgent : '',
   isStandalone = detectStandaloneMode(),
   onReloadForUpdate,
-}: Omit<MorningPagesAppProps, 'queryClient'>) {
+}: MorningPagesShellProps) {
+  const timezone = timezoneProp ?? user?.timezone ?? detectBrowserTimezone();
   const todayLocal = useMemo(() => getUserLocalDate(now(), timezone), [now, timezone]);
   const [selectedDate, setSelectedDate] = useState<string>(todayLocal);
   const [activeView, setActiveView] = useState<
@@ -146,7 +219,15 @@ export function MorningPagesShell({
     typeof navigator !== 'undefined' ? !navigator.onLine : false,
   );
   const [entriesSummaryMap, setEntriesSummaryMap] = useState<Record<string, EntrySummary>>({});
-  const [csrfToken, setCsrfToken] = useState<string>(initialCsrfToken);
+  const [internalCsrfToken, setInternalCsrfToken] = useState<string>(initialCsrfToken);
+  const csrfToken = controlledCsrfToken !== undefined ? controlledCsrfToken : internalCsrfToken;
+  const updateCsrfToken = useCallback(
+    (nextToken: string) => {
+      setInternalCsrfToken(nextToken);
+      onCsrfTokenChange?.(nextToken);
+    },
+    [onCsrfTokenChange],
+  );
 
   // Reminder & Push notification settings state (Brief 6)
   const [reminderEnabled, setReminderEnabled] = useState<boolean>(false);
@@ -157,6 +238,7 @@ export function MorningPagesShell({
   );
   const [subscribedDevices, setSubscribedDevices] = useState<PushSubscriptionItem[]>([]);
   const [settingsSavedNotice, setSettingsSavedNotice] = useState<string | null>(null);
+  const [settingsErrorNotice, setSettingsErrorNotice] = useState<string | null>(null);
 
   // Export state (Brief 7)
   const [exportFormat, setExportFormat] = useState<'zip' | 'md'>('zip');
@@ -165,7 +247,7 @@ export function MorningPagesShell({
   const [exportErrorMessage, setExportErrorMessage] = useState<string | null>(null);
 
   // Weekly AI Summaries & Consent state (Brief 8)
-  const [aiConsentAt, setAiConsentAt] = useState<string | null>(null);
+  const [aiConsentAt, setAiConsentAt] = useState<string | null>(user?.aiConsentAt ?? null);
   const [weeklySummaryEnabled, setWeeklySummaryEnabled] = useState<boolean>(false);
   const [summaryDeliveryTime, setSummaryDeliveryTime] = useState<string>('18:00');
   const [weeklySummaries, setWeeklySummaries] = useState<WeeklySummaryItem[]>([]);
@@ -220,7 +302,12 @@ export function MorningPagesShell({
     try {
       const res = await fetch('/api/entries', { credentials: 'include' });
       const csrfHeader = res.headers.get('X-CSRF-Token');
-      if (csrfHeader) setCsrfToken(csrfHeader);
+      if (csrfHeader) updateCsrfToken(csrfHeader);
+
+      if (res.status === 401) {
+        onSessionExpired?.('Your session has expired. Please sign in again.');
+        return;
+      }
 
       if (res.ok) {
         const data = (await res.json()) as EntriesListResponse;
@@ -233,7 +320,7 @@ export function MorningPagesShell({
     } catch {
       // Ignore background list fetch errors when offline
     }
-  }, []);
+  }, [onSessionExpired, updateCsrfToken]);
 
   // Load specific date's entry when selectedDate changes (checking offline IndexedDB queue first!)
   useEffect(() => {
@@ -262,9 +349,14 @@ export function MorningPagesShell({
           credentials: 'include',
         });
         const csrfHeader = res.headers.get('X-CSRF-Token');
-        if (csrfHeader) setCsrfToken(csrfHeader);
+        if (csrfHeader) updateCsrfToken(csrfHeader);
 
         if (cancelled) return;
+
+        if (res.status === 401) {
+          onSessionExpired?.('Your session has expired. Please sign in again.');
+          return;
+        }
 
         if (res.ok) {
           const detail = (await res.json()) as Partial<EntryDetail>;
@@ -291,7 +383,14 @@ export function MorningPagesShell({
     return () => {
       cancelled = true;
     };
-  }, [selectedDate, clearTimers, fetchEntriesList, offlineQueueStore]);
+  }, [
+    selectedDate,
+    clearTimers,
+    fetchEntriesList,
+    offlineQueueStore,
+    onSessionExpired,
+    updateCsrfToken,
+  ]);
 
   // Core save function with IndexedDB offline queue persistence and exponential backoff retry
   const performSave = useCallback(
@@ -337,7 +436,22 @@ export function MorningPagesShell({
         });
 
         const csrfHeader = res.headers.get('X-CSRF-Token');
-        if (csrfHeader) setCsrfToken(csrfHeader);
+        if (csrfHeader) updateCsrfToken(csrfHeader);
+
+        if (res.status === 401) {
+          // Never lose writing when a session expires mid-entry: persist to IndexedDB queue first
+          await offlineQueueStore.put({
+            entryDate: snapshotDate,
+            content: latestContentRef.current,
+            expectedUpdatedAt: expectedUpdatedAt ?? null,
+            queuedAt: now().toISOString(),
+          });
+          isSavingRef.current = false;
+          onSessionExpired?.(
+            'Your session expired. Your draft has been saved on this device — sign in again to sync.',
+          );
+          return false;
+        }
 
         if (res.ok) {
           const saved = (await res.json()) as EntryDetail;
@@ -412,7 +526,15 @@ export function MorningPagesShell({
         return false;
       }
     },
-    [autosaveDebounceMs, csrfToken, now, offlineQueueStore, retryBaseDelayMs],
+    [
+      autosaveDebounceMs,
+      csrfToken,
+      now,
+      offlineQueueStore,
+      onSessionExpired,
+      retryBaseDelayMs,
+      updateCsrfToken,
+    ],
   );
 
   // Sync any queued entries stored in IndexedDB when connection returns, using expectedUpdatedAt
@@ -612,6 +734,14 @@ export function MorningPagesShell({
 
         if (cancelled) return;
 
+        const settingsCsrf = settingsRes.headers.get('X-CSRF-Token');
+        if (settingsCsrf) updateCsrfToken(settingsCsrf);
+
+        if (settingsRes.status === 401 || subsRes.status === 401) {
+          onSessionExpired?.('Your session has expired. Please sign in again.');
+          return;
+        }
+
         if (settingsRes.ok) {
           const s = (await settingsRes.json()) as Partial<UserSettings>;
           if (typeof s.reminderEnabled === 'boolean') {
@@ -644,7 +774,7 @@ export function MorningPagesShell({
     return () => {
       cancelled = true;
     };
-  }, [activeView, pushAdapter]);
+  }, [activeView, onSessionExpired, pushAdapter, updateCsrfToken]);
 
   const saveReminderSettingsToServer = async (
     nextEnabled: boolean,
@@ -781,6 +911,12 @@ export function MorningPagesShell({
       try {
         const res = await fetch('/api/summaries', { credentials: 'include' });
         if (cancelled) return;
+        const csrfHeader = res.headers.get('X-CSRF-Token');
+        if (csrfHeader) updateCsrfToken(csrfHeader);
+        if (res.status === 401) {
+          onSessionExpired?.('Your session has expired. Please sign in again.');
+          return;
+        }
         if (res.ok) {
           const data = (await res.json()) as Partial<WeeklySummariesListResponse>;
           if (Array.isArray(data.summaries)) {
@@ -796,10 +932,11 @@ export function MorningPagesShell({
     return () => {
       cancelled = true;
     };
-  }, [activeView]);
+  }, [activeView, onSessionExpired, updateCsrfToken]);
 
   const handleGrantAiConsentAndEnable = async () => {
     setSettingsSavedNotice(null);
+    setSettingsErrorNotice(null);
     const res = await fetch('/api/settings', {
       method: 'PUT',
       credentials: 'include',
@@ -814,16 +951,35 @@ export function MorningPagesShell({
       }),
     });
 
+    const csrfHeader = res.headers.get('X-CSRF-Token');
+    if (csrfHeader) updateCsrfToken(csrfHeader);
+
+    if (res.status === 401) {
+      onSessionExpired?.('Your session has expired. Please sign in again.');
+      return;
+    }
+
     if (res.ok) {
       const updated = (await res.json()) as Partial<UserSettings>;
       setAiConsentAt(updated.aiConsentAt ?? now().toISOString());
       setWeeklySummaryEnabled(Boolean(updated.weeklySummaryEnabled ?? true));
       setSettingsSavedNotice('Weekly AI summary consent granted and summaries enabled.');
+      return;
+    }
+
+    try {
+      const errBody = (await res.json()) as { error?: { message?: string } };
+      setSettingsErrorNotice(
+        errBody.error?.message ?? 'Unable to enable weekly AI summaries right now.',
+      );
+    } catch {
+      setSettingsErrorNotice('Unable to enable weekly AI summaries right now.');
     }
   };
 
   const handleWithdrawAiConsent = async () => {
     setSettingsSavedNotice(null);
+    setSettingsErrorNotice(null);
     const res = await fetch('/api/settings', {
       method: 'PUT',
       credentials: 'include',
@@ -836,6 +992,14 @@ export function MorningPagesShell({
         weeklySummaryEnabled: false,
       }),
     });
+
+    const csrfHeader = res.headers.get('X-CSRF-Token');
+    if (csrfHeader) updateCsrfToken(csrfHeader);
+
+    if (res.status === 401) {
+      onSessionExpired?.('Your session has expired. Please sign in again.');
+      return;
+    }
 
     if (res.ok) {
       setAiConsentAt(null);
@@ -852,6 +1016,14 @@ export function MorningPagesShell({
         'X-CSRF-Token': csrfToken,
       },
     });
+
+    const csrfHeader = res.headers.get('X-CSRF-Token');
+    if (csrfHeader) updateCsrfToken(csrfHeader);
+
+    if (res.status === 401) {
+      onSessionExpired?.('Your session has expired. Please sign in again.');
+      return;
+    }
 
     if (res.ok) {
       setWeeklySummaries((prev) => prev.filter((s) => s.weekStart !== weekStart));
@@ -872,6 +1044,14 @@ export function MorningPagesShell({
         method: 'GET',
         credentials: 'include',
       });
+
+      const csrfHeader = res.headers.get('X-CSRF-Token');
+      if (csrfHeader) updateCsrfToken(csrfHeader);
+
+      if (res.status === 401) {
+        onSessionExpired?.('Your session has expired. Please sign in again.');
+        return;
+      }
 
       if (!res.ok) {
         if (res.status === 429) {
@@ -909,6 +1089,15 @@ export function MorningPagesShell({
       setIsExporting(false);
     }
   };
+
+  const handleSafeSignOut = useCallback(async () => {
+    if (isDirtyRef.current) {
+      await performSave();
+    }
+    if (onSignOut) {
+      await onSignOut();
+    }
+  }, [onSignOut, performSave]);
 
   const sortedEntriesList = useMemo(
     () =>
@@ -1020,11 +1209,51 @@ export function MorningPagesShell({
           >
             Settings
           </button>
+          {user && onSignOut && (
+            <button
+              type="button"
+              onClick={() => void handleSafeSignOut()}
+              className="px-2.5 py-1.5 ml-1 rounded-lg text-xs font-medium text-stone-600 dark:text-stone-400 hover:bg-stone-200/60 dark:hover:bg-stone-800 focus:outline-none focus:ring-2 focus:ring-stone-500"
+            >
+              Sign out
+            </button>
+          )}
         </nav>
       </header>
 
-      {/* Banners for Service Worker updates, iOS Add to Home Screen, and offline state */}
+      {/* Banners for verification, Service Worker updates, iOS Add to Home Screen, and offline state */}
       <div className="w-full max-w-3xl mx-auto px-4 pt-3 space-y-2 empty:hidden">
+        {authBannerMessage && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-3 shadow-sm"
+          >
+            <span>{authBannerMessage}</span>
+            {onDismissAuthBanner && (
+              <button
+                type="button"
+                aria-label="Dismiss account notice"
+                onClick={onDismissAuthBanner}
+                className="text-emerald-800 dark:text-emerald-300 hover:underline px-2 py-1"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
+
+        {user?.requiresVerificationBanner && (
+          <div
+            role="status"
+            aria-label="Email verification reminder"
+            className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-2.5 text-xs text-amber-950 dark:text-amber-200 shadow-sm"
+          >
+            Please verify your email address (<strong>{user.email}</strong>) using the link we sent
+            you. You can write and save entries now, and email verification unlocks weekly AI
+            summaries.
+          </div>
+        )}
         {swUpdateAvailable && (
           <div
             role="status"
@@ -1570,7 +1799,24 @@ export function MorningPagesShell({
                   </button>
                 )}
               </div>
+
+              {settingsErrorNotice && (
+                <p role="alert" className="text-xs text-red-700 dark:text-red-400">
+                  {settingsErrorNotice}
+                </p>
+              )}
             </div>
+
+            {user && onSignOut && onSignedOutLocally && onSessionExpired && (
+              <AccountSettingsSection
+                user={user}
+                csrfToken={csrfToken}
+                onCsrfTokenChange={updateCsrfToken}
+                onSignOut={handleSafeSignOut}
+                onSignedOutLocally={onSignedOutLocally}
+                onSessionExpired={onSessionExpired}
+              />
+            )}
           </section>
         )}
       </main>
@@ -1619,10 +1865,262 @@ export function MorningPagesShell({
   );
 }
 
+function AuthenticatedAppGate({
+  initialUser,
+  initialPath,
+  initialCsrfToken,
+  timezone,
+  ...shellProps
+}: Omit<MorningPagesAppProps, 'queryClient'>) {
+  const queryClient = useQueryClient();
+  const [urlRoute, setUrlRoute] = useState<AuthUrlRoute>(() => parseAuthUrlRoute(initialPath));
+  const [authStatus, setAuthStatus] = useState<'loading' | 'authenticated' | 'unauthenticated'>(
+    () => {
+      if (urlRoute.route === 'reset-password') return 'unauthenticated';
+      if (initialUser !== undefined) {
+        return initialUser !== null ? 'authenticated' : 'unauthenticated';
+      }
+      return 'loading';
+    },
+  );
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(initialUser ?? null);
+  const [csrfToken, setCsrfToken] = useState<string>(initialCsrfToken ?? '');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authBannerMessage, setAuthBannerMessage] = useState<string | null>(null);
+  const [isAuthOffline, setIsAuthOffline] = useState<boolean>(false);
+  const verifiedInAppTokenRef = useRef<string | null>(null);
+
+  const initialRouteRef = useRef<AuthUrlRoute>(urlRoute);
+
+  const handleClearUrlRoute = useCallback(() => {
+    setUrlRoute({ route: 'app', token: null });
+    clearBrowserAuthRoute();
+  }, []);
+
+  // Bootstrap session from GET /api/auth/me once on mount unless initialUser was explicitly provided
+  useEffect(() => {
+    if (initialUser !== undefined || initialRouteRef.current.route === 'reset-password') {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function bootstrapSession() {
+      try {
+        const session = await fetchCurrentSession();
+        if (cancelled) return;
+
+        if (session) {
+          writeCachedUserProfile(session.user);
+          setCurrentUser(session.user);
+          setCsrfToken(session.csrfToken);
+          setIsAuthOffline(false);
+          setAuthStatus('authenticated');
+        } else {
+          clearCachedUserProfile();
+          setCurrentUser(null);
+          setCsrfToken('');
+          setIsAuthOffline(false);
+          setAuthStatus('unauthenticated');
+        }
+      } catch {
+        if (cancelled) return;
+        const cachedUser = readCachedUserProfile();
+        if (cachedUser) {
+          setCurrentUser(cachedUser);
+          setCsrfToken('');
+          setIsAuthOffline(true);
+          setAuthStatus('authenticated');
+        } else {
+          setCurrentUser(null);
+          setCsrfToken('');
+          setIsAuthOffline(true);
+          setAuthStatus('unauthenticated');
+        }
+      }
+    }
+
+    void bootstrapSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialUser]);
+
+  // If an already-authenticated user opens /verify-email?token=..., consume token in-place and update user state
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || urlRoute.route !== 'verify-email') {
+      return;
+    }
+    const token = urlRoute.token;
+    if (!token || verifiedInAppTokenRef.current === token) {
+      return;
+    }
+    verifiedInAppTokenRef.current = token;
+
+    let cancelled = false;
+    void verifyEmailToken(token)
+      .then((result) => {
+        if (cancelled) return;
+        if (result.user) {
+          setCurrentUser(result.user);
+          writeCachedUserProfile(result.user);
+        } else {
+          setCurrentUser((prev) => {
+            if (!prev) return prev;
+            const updated: AuthUser = {
+              ...prev,
+              emailVerified: true,
+              requiresVerificationBanner: false,
+            };
+            writeCachedUserProfile(updated);
+            return updated;
+          });
+        }
+        setAuthBannerMessage('Your email address has been verified.');
+        handleClearUrlRoute();
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setAuthBannerMessage(
+          err instanceof Error
+            ? err.message
+            : 'Verification link is invalid, expired, or has already been used.',
+        );
+        handleClearUrlRoute();
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, handleClearUrlRoute, urlRoute.route, urlRoute.token]);
+
+  const handleSignedOutLocally = useCallback(
+    (notice: string) => {
+      clearCachedUserProfile();
+      queryClient.clear();
+      setCurrentUser(null);
+      setCsrfToken('');
+      setAuthBannerMessage(null);
+      setAuthNotice(notice);
+      setAuthStatus('unauthenticated');
+    },
+    [queryClient],
+  );
+
+  const handleSessionExpired = useCallback(
+    (message = 'Your session has expired. Please sign in again.') => {
+      handleSignedOutLocally(message);
+    },
+    [handleSignedOutLocally],
+  );
+
+  // If booted offline with cached profile (no CSRF token yet), re-verify session when network returns
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || csrfToken !== '' || initialUser !== undefined) {
+      return;
+    }
+
+    const onOnline = () => {
+      void fetchCurrentSession()
+        .then((session) => {
+          if (session) {
+            writeCachedUserProfile(session.user);
+            setCurrentUser(session.user);
+            setCsrfToken(session.csrfToken);
+            setIsAuthOffline(false);
+          } else {
+            handleSessionExpired(
+              'Your session expired while offline. Any drafts remain saved locally — sign in to sync.',
+            );
+          }
+        })
+        .catch(() => {
+          // Still offline
+        });
+    };
+
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+    };
+  }, [authStatus, csrfToken, handleSessionExpired, initialUser]);
+
+  const handleAuthenticated = useCallback(
+    (session: AuthSessionResult) => {
+      writeCachedUserProfile(session.user);
+      setCurrentUser(session.user);
+      setCsrfToken(session.csrfToken);
+      setAuthNotice(null);
+      setIsAuthOffline(false);
+      setAuthStatus('authenticated');
+      handleClearUrlRoute();
+    },
+    [handleClearUrlRoute],
+  );
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await logoutUser(csrfToken);
+    } finally {
+      handleSignedOutLocally('You have been signed out.');
+    }
+  }, [csrfToken, handleSignedOutLocally]);
+
+  if (authStatus === 'loading') {
+    return (
+      <div className="min-h-screen bg-[#faf8f5] dark:bg-stone-950 text-stone-900 dark:text-stone-100 flex items-center justify-center px-4">
+        <p
+          role="status"
+          aria-live="polite"
+          className="text-sm font-serif text-stone-600 dark:text-stone-400"
+        >
+          Checking your session…
+        </p>
+      </div>
+    );
+  }
+
+  if (authStatus === 'unauthenticated' || !currentUser) {
+    const screenMode =
+      urlRoute.route === 'reset-password'
+        ? 'reset-password'
+        : urlRoute.route === 'verify-email'
+          ? 'verify-email'
+          : 'login';
+
+    return (
+      <AuthScreen
+        initialMode={screenMode}
+        initialToken={urlRoute.token}
+        initialNotice={authNotice}
+        timezone={timezone ?? detectBrowserTimezone()}
+        isOffline={isAuthOffline}
+        onAuthenticated={handleAuthenticated}
+        onClearUrlRoute={handleClearUrlRoute}
+      />
+    );
+  }
+
+  return (
+    <MorningPagesShell
+      {...shellProps}
+      timezone={timezone}
+      user={currentUser}
+      csrfToken={csrfToken}
+      onCsrfTokenChange={setCsrfToken}
+      onSignOut={handleSignOut}
+      onSignedOutLocally={handleSignedOutLocally}
+      onSessionExpired={handleSessionExpired}
+      authBannerMessage={authBannerMessage}
+      onDismissAuthBanner={() => setAuthBannerMessage(null)}
+    />
+  );
+}
+
 export function App({ queryClient = defaultQueryClient, ...rest }: MorningPagesAppProps) {
   return (
     <QueryClientProvider client={queryClient}>
-      <MorningPagesShell {...rest} />
+      <AuthenticatedAppGate {...rest} />
     </QueryClientProvider>
   );
 }
