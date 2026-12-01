@@ -1,10 +1,23 @@
 // @vitest-environment jsdom
+import type { AuthUser } from '@firstwrite/shared';
 import { QueryClient } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App.js';
 import type { BrowserPushAdapter } from './pushClient.js';
+
+const testUser: AuthUser = {
+  id: '1',
+  email: 'writer@example.com',
+  timezone: 'Africa/Johannesburg',
+  emailVerified: true,
+  emailVerifiedAt: '2026-11-01T08:00:00.000Z',
+  aiConsentAt: null,
+  deletionScheduledAt: null,
+  deletionHardDeleteAt: null,
+  requiresVerificationBanner: false,
+};
 
 describe('Brief 6: Frontend Settings UI, Permission Explanation & Push Subscription Flow', () => {
   afterEach(() => {
@@ -77,6 +90,13 @@ describe('Brief 6: Frontend Settings UI, Permission Explanation & Push Subscript
         });
       }
 
+      if (method === 'GET' && url === '/api/auth/sessions') {
+        return new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
       if (method === 'POST' && url === '/api/push/subscribe') {
         return new Response(
           JSON.stringify({
@@ -120,6 +140,8 @@ describe('Brief 6: Frontend Settings UI, Permission Explanation & Push Subscript
     render(
       <App
         queryClient={queryClient}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
         timezone="Africa/Johannesburg"
         pushAdapter={mockPushAdapter}
         vapidPublicKey="TEST_VAPID_PUBLIC_KEY"
@@ -193,7 +215,15 @@ describe('Brief 6: Frontend Settings UI, Permission Explanation & Push Subscript
     );
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<App queryClient={queryClient} timezone="UTC" pushAdapter={deniedPushAdapter} />);
+    render(
+      <App
+        queryClient={queryClient}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
+        timezone="UTC"
+        pushAdapter={deniedPushAdapter}
+      />,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
 
@@ -223,7 +253,14 @@ describe('Brief 6: Frontend Settings UI, Permission Explanation & Push Subscript
     });
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<App queryClient={queryClient} timezone="UTC" />);
+    render(
+      <App
+        queryClient={queryClient}
+        initialUser={testUser}
+        initialCsrfToken="test-csrf-token"
+        timezone="UTC"
+      />,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
 

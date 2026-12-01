@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { eq } from 'drizzle-orm';
+import { hashPassword } from '../auth/crypto.js';
 import { loadConfig } from '../config.js';
 import { createDbPool } from './index.js';
 import { users, userSettings } from './schema.js';
@@ -11,33 +12,45 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../../.env') });
 dotenv.config();
 
+export const DEV_SEED_EMAIL = 'dev@example.com';
+export const DEV_SEED_PASSWORD = 'morning-pages-dev';
+const LEGACY_PLACEHOLDER_HASH =
+  '$argon2id$v=19$m=65536,t=3,p=4$c2VlZGVkc2FsdDEyMzQ1Ng$R29vZFBhc3N3b3JkSGFzaFBsYWNlaG9sZGVyMTIzNDU2';
+
 export async function runSeed(connectionString: string) {
   const logger = createLogger();
   const { pool, db } = createDbPool(connectionString);
 
   try {
-    const devEmail = 'dev@example.com';
     logger.info('Seeding local development database...');
 
     const existing = await db
-      .select({ id: users.id })
+      .select({ id: users.id, passwordHash: users.passwordHash })
       .from(users)
-      .where(eq(users.email, devEmail))
+      .where(eq(users.email, DEV_SEED_EMAIL))
       .limit(1);
 
     let userId: bigint;
 
     if (existing.length > 0 && existing[0]) {
       userId = existing[0].id;
-      logger.info({ userId: userId.toString() }, 'Seed user already exists, skipping insert.');
+      if (existing[0].passwordHash === LEGACY_PLACEHOLDER_HASH) {
+        const realHash = await hashPassword(DEV_SEED_PASSWORD);
+        await db.update(users).set({ passwordHash: realHash }).where(eq(users.id, userId));
+        logger.info(
+          { userId: userId.toString() },
+          'Upgraded seed user from placeholder hash to a working Argon2id password hash.',
+        );
+      } else {
+        logger.info({ userId: userId.toString() }, 'Seed user already exists, skipping insert.');
+      }
     } else {
+      const passwordHash = await hashPassword(DEV_SEED_PASSWORD);
       const inserted = await db
         .insert(users)
         .values({
-          email: devEmail,
-          // Placeholder argon2id hash for local seed user (Brief 3 implements real auth)
-          passwordHash:
-            '$argon2id$v=19$m=65536,t=3,p=4$c2VlZGVkc2FsdDEyMzQ1Ng$R29vZFBhc3N3b3JkSGFzaFBsYWNlaG9sZGVyMTIzNDU2',
+          email: DEV_SEED_EMAIL,
+          passwordHash,
           timezone: 'Africa/Johannesburg',
           emailVerifiedAt: new Date(),
         })
