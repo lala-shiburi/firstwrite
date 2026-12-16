@@ -362,6 +362,7 @@ describe('Brief 8: Weekly Summary Pipeline', () => {
 
     // Drain worker queue
     const drainRes = await h.queue.drainSummaryJobs({
+      now: h.getClock,
       config: h.config,
       summariesRepo: h.summariesRepo,
       llmProvider: h.mockLlmProvider,
@@ -409,6 +410,7 @@ describe('Brief 8: Weekly Summary Pipeline', () => {
     });
 
     const drainRes = await h.queue.drainSummaryJobs({
+      now: h.getClock,
       config: h.config,
       summariesRepo: h.summariesRepo,
       llmProvider: h.mockLlmProvider,
@@ -463,6 +465,7 @@ describe('Brief 8: Weekly Summary Pipeline', () => {
       queue: h.queue,
     });
     const drain1 = await h.queue.drainSummaryJobs({
+      now: h.getClock,
       config: h.config,
       summariesRepo: h.summariesRepo,
       llmProvider: h.mockLlmProvider,
@@ -498,6 +501,7 @@ describe('Brief 8: Weekly Summary Pipeline', () => {
       queue: h.queue,
     });
     const drain2 = await h.queue.drainSummaryJobs({
+      now: h.getClock,
       config: h.config,
       summariesRepo: h.summariesRepo,
       llmProvider: h.mockLlmProvider,
@@ -531,6 +535,7 @@ describe('Brief 8: Weekly Summary Pipeline', () => {
 
     // Mid-run (after entries are loaded in the worker, right before the LLM API call), user withdraws consent
     const drainRes = await h.queue.drainSummaryJobs({
+      now: h.getClock,
       config: h.config,
       summariesRepo: h.summariesRepo,
       llmProvider: h.mockLlmProvider,
@@ -594,6 +599,7 @@ describe('Brief 8: Weekly Summary Pipeline', () => {
 
     const operatorAlerts: Array<{ code: string; spentUsd: number; limitUsd: number }> = [];
     const drainRes = await h.queue.drainSummaryJobs({
+      now: h.getClock,
       config: h.config,
       summariesRepo: h.summariesRepo,
       llmProvider: h.mockLlmProvider,
@@ -657,6 +663,7 @@ describe('Brief 8: Weekly Summary Pipeline', () => {
 
     // Run worker
     await h.queue.drainSummaryJobs({
+      now: h.getClock,
       config: h.config,
       summariesRepo: h.summariesRepo,
       llmProvider: h.mockLlmProvider,
