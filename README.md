@@ -192,3 +192,10 @@ npm run test        # Vitest unit & integration test suite
 - Added the main-branch CI/deploy workflow with shared build, PostgreSQL 15 API migration/tests, web lint/build/tests, serialized exact-SHA deploys, pinned SSH host fingerprint, pre-migration encrypted dump, migrations before app restart, HTTPS health/redirect checks, and post-check image pruning.
 - Added an encrypted `pg_dump` backup script and the complete deployment, restore, rollback, key rotation, security incident, and monitoring procedure in [deploy/OPERATIONS.md](./deploy/OPERATIONS.md). The runbook has a live-VPS restore-test log ready to complete; that live test requires VPS/object-storage access and has not been represented as already performed.
 - Run `npm run check` for lint, typecheck, and the complete automated test suite.
+
+## Fix: Accurate Save Status and Unblocked Deploys
+
+- **Save errors are no longer reported as "offline"** ([`apps/web/src/App.tsx`](./apps/web/src/App.tsx)). "Offline, will retry" now only appears when a request never reaches the server. A 5xx or 429 shows "Server problem, will retry" and retries with backoff. A 413 or other rejection shows a "kept on this device" message and waits for the next edit instead of resending text that can't succeed. A `403 CSRF_INVALID` fetches a fresh token from `GET /api/auth/csrf` and retries once. Every failure still keeps the draft in IndexedDB first.
+- **Queued drafts sync on startup.** Drafts left from an earlier visit are synced as soon as the app opens online with a CSRF token, instead of waiting for an `online` event. The open day's draft is saved by the editor and other days by the queue sync, so the two never send the same day and race into a false conflict.
+- **Date-independent summary tests** ([`apps/api/src/summaries/summaries.test.ts`](./apps/api/src/summaries/summaries.test.ts)). Every `drainSummaryJobs` call now uses the test clock. The spend-ceiling test had been using the real date, so it started failing on 1 December 2026 and blocked deploys from `main`.
+- Run the new frontend tests with `npx vitest run apps/web/src/saveErrors.test.tsx`, or everything with `npm run check`.

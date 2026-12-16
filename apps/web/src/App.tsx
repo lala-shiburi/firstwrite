@@ -26,7 +26,34 @@ import { AuthScreen } from './AuthScreen.js';
 import { createBrowserOfflineQueueStore, type OfflineEntryQueueStore } from './offlineQueue.js';
 import { createDefaultBrowserPushAdapter, type BrowserPushAdapter } from './pushClient.js';
 
-export type SaveStatus = 'idle' | 'saving' | 'saved' | 'offline' | 'conflict';
+/**
+ * - `offline`: the request never reached the server (network failure); retried with backoff.
+ * - `retrying`: the server answered with a temporary failure (5xx / 429); retried with backoff.
+ * - `error`: the server rejected the save and retrying unchanged text won't help (e.g. 413);
+ *   the draft stays on this device and the next edit tries again.
+ */
+export type SaveStatus =
+  'idle' | 'saving' | 'saved' | 'offline' | 'retrying' | 'error' | 'conflict';
+
+async function readApiErrorCode(res: Response): Promise<string | null> {
+  try {
+    const body = (await res.json()) as { error?: { code?: unknown } };
+    return typeof body.error?.code === 'string' ? body.error.code : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFreshCsrfToken(): Promise<string | null> {
+  try {
+    const res = await fetch('/api/auth/csrf', { credentials: 'include' });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { csrfToken?: unknown };
+    return typeof body.csrfToken === 'string' ? body.csrfToken : res.headers.get('X-CSRF-Token');
+  } catch {
+    return null;
+  }
+}
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -214,6 +241,8 @@ export function MorningPagesShell({
   const [serverUpdatedAt, setServerUpdatedAt] = useState<string | null>(null);
   const [conflictServerEntry, setConflictServerEntry] = useState<EntryDetail | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
+  const [saveErrorMessage, setSaveErrorMessage] = useState<string>('');
+  const [restoredDraftDate, setRestoredDraftDate] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState<boolean>(false);
   const [isNetworkOffline, setIsNetworkOffline] = useState<boolean>(
     typeof navigator !== 'undefined' ? !navigator.onLine : false,
@@ -280,6 +309,10 @@ export function MorningPagesShell({
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSavingRef = useRef<boolean>(false);
 
+  // Read by saves scheduled from older closures (retry timers), so a refreshed token is used at once
+  const csrfTokenRef = useRef<string>(csrfToken);
+  csrfTokenRef.current = csrfToken;
+
   const wordCount = useMemo(() => countWords(content), [content]);
   const goalProgressPct = useMemo(
     () => Math.min(100, Math.round((wordCount / Math.max(1, dailyWordGoal)) * 100)),
@@ -339,41 +372,58 @@ export function MorningPagesShell({
         latestUpdatedAtRef.current = queuedDraft.expectedUpdatedAt;
         setIsDirty(true);
         isDirtyRef.current = true;
-        setSaveStatus('offline');
+        // A queued draft is unsynced, not proof we're offline: ask for a save once we can send one
+        setSaveStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'idle');
+        setRestoredDraftDate(targetDate);
         return;
       }
 
       // 2. Otherwise fetch from the API
+      let res: Response;
       try {
-        const res = await fetch(`/api/entries/${targetDate}`, {
+        res = await fetch(`/api/entries/${targetDate}`, {
           credentials: 'include',
         });
-        const csrfHeader = res.headers.get('X-CSRF-Token');
-        if (csrfHeader) updateCsrfToken(csrfHeader);
-
-        if (cancelled) return;
-
-        if (res.status === 401) {
-          onSessionExpired?.('Your session has expired. Please sign in again.');
-          return;
-        }
-
-        if (res.ok) {
-          const detail = (await res.json()) as Partial<EntryDetail>;
-          if (!isDirtyRef.current && typeof detail.content === 'string') {
-            setContent(detail.content);
-            setServerUpdatedAt(detail.updatedAt ?? null);
-            setSaveStatus('saved');
-          }
-        } else if (res.status === 404) {
-          if (!isDirtyRef.current) {
-            setContent('');
-            setServerUpdatedAt(null);
-            setSaveStatus('idle');
-          }
-        }
       } catch {
-        setIsNetworkOffline(true);
+        // fetch() only rejects when the request never reached the server
+        if (!cancelled) setIsNetworkOffline(true);
+        return;
+      }
+
+      const csrfHeader = res.headers.get('X-CSRF-Token');
+      if (csrfHeader) updateCsrfToken(csrfHeader);
+
+      if (cancelled) return;
+      // The server answered, so we're online whatever the status code says
+      setIsNetworkOffline(false);
+
+      if (res.status === 401) {
+        onSessionExpired?.('Your session has expired. Please sign in again.');
+        return;
+      }
+
+      if (res.ok) {
+        let detail: Partial<EntryDetail> | null = null;
+        try {
+          detail = (await res.json()) as Partial<EntryDetail>;
+        } catch {
+          detail = null;
+        }
+        if (cancelled) return;
+        if (!isDirtyRef.current && typeof detail?.content === 'string') {
+          setContent(detail.content);
+          setServerUpdatedAt(detail.updatedAt ?? null);
+          setSaveStatus('saved');
+        }
+      } else if (res.status === 404) {
+        if (!isDirtyRef.current) {
+          setContent('');
+          setServerUpdatedAt(null);
+          setSaveStatus('idle');
+        }
+      } else if (!isDirtyRef.current) {
+        setSaveErrorMessage("Couldn't load this day, please reload");
+        setSaveStatus('error');
       }
     }
 
@@ -394,7 +444,10 @@ export function MorningPagesShell({
 
   // Core save function with IndexedDB offline queue persistence and exponential backoff retry
   const performSave = useCallback(
-    async function saveNow(overrideExpectedUpdatedAt?: string | null): Promise<boolean> {
+    async function saveNow(
+      overrideExpectedUpdatedAt?: string | null,
+      afterCsrfRefresh = false,
+    ): Promise<boolean> {
       if (!isDirtyRef.current && overrideExpectedUpdatedAt === undefined) {
         return true;
       }
@@ -427,7 +480,7 @@ export function MorningPagesShell({
           credentials: 'include',
           headers: {
             'Content-Type': 'application/json',
-            'X-CSRF-Token': csrfToken,
+            'X-CSRF-Token': csrfTokenRef.current,
           },
           body: JSON.stringify({
             content: snapshotText,
@@ -457,6 +510,7 @@ export function MorningPagesShell({
           const saved = (await res.json()) as EntryDetail;
           retryCountRef.current = 0;
           setIsNetworkOffline(false);
+          setSaveErrorMessage('');
           setServerUpdatedAt(saved.updatedAt);
           latestUpdatedAtRef.current = saved.updatedAt;
           setConflictServerEntry(null);
@@ -503,7 +557,45 @@ export function MorningPagesShell({
           return false;
         }
 
-        throw new Error(`Save failed with HTTP ${res.status}`);
+        // The server answered, so this is not an offline failure. Keep the draft on this device
+        // first (never lose writing), then decide whether retrying can help.
+        await offlineQueueStore.put({
+          entryDate: snapshotDate,
+          content: latestContentRef.current,
+          expectedUpdatedAt: expectedUpdatedAt ?? null,
+          queuedAt: now().toISOString(),
+        });
+        isSavingRef.current = false;
+        setIsNetworkOffline(false);
+        const errorCode = await readApiErrorCode(res);
+
+        if (res.status === 403 && errorCode === 'CSRF_INVALID' && !afterCsrfRefresh) {
+          const freshToken = await fetchFreshCsrfToken();
+          if (freshToken) {
+            csrfTokenRef.current = freshToken;
+            updateCsrfToken(freshToken);
+            return saveNow(overrideExpectedUpdatedAt, true);
+          }
+        }
+
+        if (res.status >= 500 || res.status === 429) {
+          setSaveStatus('retrying');
+          retryCountRef.current += 1;
+          const backoffMs = retryBaseDelayMs * Math.pow(2, Math.min(4, retryCountRef.current - 1));
+          retryTimerRef.current = setTimeout(() => {
+            void saveNow();
+          }, backoffMs);
+          return false;
+        }
+
+        // Retrying the same text won't succeed; the next edit triggers a fresh save attempt.
+        setSaveErrorMessage(
+          res.status === 413
+            ? 'Too long to save, kept on this device'
+            : "Couldn't save, kept on this device",
+        );
+        setSaveStatus('error');
+        return false;
       } catch {
         // Network failure: persist entry locally in IndexedDB queue, show "Offline, will retry", and retry with backoff
         isSavingRef.current = false;
@@ -542,8 +634,9 @@ export function MorningPagesShell({
   const syncOfflineQueuedEntries = useCallback(async () => {
     const queuedItems = await offlineQueueStore.listAll();
     for (const item of queuedItems) {
-      if (item.entryDate === latestDateRef.current && isDirtyRef.current) {
-        // Active date is handled by performSave()
+      if (item.entryDate === latestDateRef.current) {
+        // The editor owns the open day's draft (restored on load, saved by performSave());
+        // sending it here too could race that save into a false conflict.
         continue;
       }
       try {
@@ -552,7 +645,7 @@ export function MorningPagesShell({
           credentials: 'include',
           headers: {
             'Content-Type': 'application/json',
-            'X-CSRF-Token': csrfToken,
+            'X-CSRF-Token': csrfTokenRef.current,
           },
           body: JSON.stringify({
             content: item.content,
@@ -667,6 +760,27 @@ export function MorningPagesShell({
       window.removeEventListener('sw-update-available', onSwUpdateAvailable);
     };
   }, [performSave, syncOfflineQueuedEntries]);
+
+  // Drafts queued in an earlier visit would otherwise wait for an `online` event that never
+  // comes when the app is opened while already online. Sync them once a CSRF token exists.
+  const startupSyncDoneRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (startupSyncDoneRef.current || !csrfToken) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    startupSyncDoneRef.current = true;
+    void syncOfflineQueuedEntries();
+  }, [csrfToken, syncOfflineQueuedEntries]);
+
+  // Save a draft restored into the editor as soon as we're online with a CSRF token,
+  // instead of leaving it "unsaved" until the next keystroke.
+  useEffect(() => {
+    if (!restoredDraftDate || !csrfToken) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    setRestoredDraftDate(null);
+    if (restoredDraftDate === latestDateRef.current && isDirtyRef.current) {
+      void performSave();
+    }
+  }, [restoredDraftDate, csrfToken, performSave]);
 
   useEffect(() => {
     return () => {
@@ -1114,13 +1228,17 @@ export function MorningPagesShell({
       ? 'Saving…'
       : saveStatus === 'saved'
         ? 'Saved'
-        : saveStatus === 'offline' || isNetworkOffline
-          ? 'Offline, will retry'
-          : saveStatus === 'conflict'
-            ? 'Conflict detected'
-            : isDirty
-              ? 'Unsaved changes'
-              : 'Ready';
+        : saveStatus === 'error'
+          ? saveErrorMessage || "Couldn't save, kept on this device"
+          : saveStatus === 'retrying'
+            ? 'Server problem, will retry'
+            : saveStatus === 'offline' || isNetworkOffline
+              ? 'Offline, will retry'
+              : saveStatus === 'conflict'
+                ? 'Conflict detected'
+                : isDirty
+                  ? 'Unsaved changes'
+                  : 'Ready';
 
   return (
     <div className="min-h-screen bg-[#faf8f5] dark:bg-stone-950 text-stone-900 dark:text-stone-100 transition-colors motion-reduce:transition-none flex flex-col">
@@ -1853,9 +1971,14 @@ export function MorningPagesShell({
                 ? 'bg-emerald-500'
                 : saveStatus === 'saving'
                   ? 'bg-sky-500'
-                  : saveStatus === 'offline' || saveStatus === 'conflict' || isNetworkOffline
-                    ? 'bg-amber-500'
-                    : 'bg-stone-400'
+                  : saveStatus === 'error'
+                    ? 'bg-rose-500'
+                    : saveStatus === 'offline' ||
+                        saveStatus === 'retrying' ||
+                        saveStatus === 'conflict' ||
+                        isNetworkOffline
+                      ? 'bg-amber-500'
+                      : 'bg-stone-400'
             }`}
           />
           <span>{statusLabel}</span>
